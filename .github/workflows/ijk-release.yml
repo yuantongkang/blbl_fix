@@ -58,8 +58,14 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$BUILD_RUN_ID" =~ ^[0-9]+$ ]]
-          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID" | jq -e --arg sha "$GITHUB_SHA" '
-            .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/ijk-release.yml"'
+          build_sha=$(gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID" | jq -er --arg repo "$GH_REPO" '
+            select(.head_repository.full_name == $repo and .head_branch == "main" and .event == "workflow_dispatch"
+              and .conclusion == "success" and .path == ".github/workflows/ijk-release.yml") | .head_sha')
+          if [[ "$build_sha" != "$GITHUB_SHA" ]]; then
+            gh api "repos/$GH_REPO/compare/$build_sha...$GITHUB_SHA" | jq -e '
+              .status == "ahead" and [.files[].filename] == [".github/workflows/ijk-release.yml"]'
+          fi
+          echo "BUILD_SHA=$build_sha" >> "$GITHUB_ENV"
           gh run download "$BUILD_RUN_ID" -n ijk-unsigned -D unsigned
           version=$(jq -er '.elements[0].versionName' unsigned/output-metadata.json)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -67,14 +73,16 @@ jobs:
       - name: 核对草稿、签名证书和全部 APK 内容
         run: |
           set -euo pipefail
-          gh release view "v$VERSION" --json isDraft,targetCommitish,assets | jq -e --arg sha "$GITHUB_SHA" '
+          gh release view "v$VERSION" --json isDraft,targetCommitish,assets | jq -e --arg sha "$BUILD_SHA" '
             .isDraft and .targetCommitish == $sha and (.assets | length == 5)'
           gh release download "v$VERSION" --pattern '*.apk' --dir signed
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           for abi in arm64-v8a armeabi-v7a x86 x86_64 universal; do
             apk="signed/blbl-$VERSION-ijk-$abi.apk"
             "$tools/apksigner" verify --print-certs "$apk" > cert.txt
-            grep -Fx 'Signer #1 certificate SHA-256 digest: e32657d43e4e89e0e55523475b86e0a50609189e4f56c53328b7633fa1406d1e' cert.txt
+            digest=$(awk '/Signer.* certificate SHA-256 digest:/ && !/^Source Stamp/ { print $NF }' cert.txt | sort -u)
+            echo "$abi 签名证书 SHA-256 $digest"
+            test "$digest" = 'e32657d43e4e89e0e55523475b86e0a50609189e4f56c53328b7633fa1406d1e'
             "$tools/zipalign" -c 4 "$apk"
             unzip -q "unsigned/app-$abi-release-unsigned.apk" -d "original-$abi"
             unzip -q "$apk" -d "verified-$abi" -x 'META-INF/*.RSA' 'META-INF/*.SF' 'META-INF/MANIFEST.MF'
