@@ -9,6 +9,9 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.prefs.AppPrefs
+import blbl.cat3399.core.tv.TvDisplayMode
+import blbl.cat3399.core.tv.isTvDevice
+import blbl.cat3399.core.tv.preferredTvMode
 
 object WindowDisplayPolicy {
     private data class Options(
@@ -26,6 +29,35 @@ object WindowDisplayPolicy {
     fun reapply(activity: Activity) {
         applyWindow(activity)
         requestApplyInsets(activity)
+    }
+
+    @Suppress("DEPRECATION")
+    fun applyTvRefreshRate(activity: Activity) {
+        if (!activity.isTvDevice()) return
+        val window = activity.window ?: return
+        val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            activity.display ?: return
+        } else {
+            activity.windowManager.defaultDisplay
+        }
+        if (!display.isValid) return
+
+        val attrs = window.attributes
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val current = display.mode
+            val modes = display.supportedModes.map { mode ->
+                TvDisplayMode(mode.modeId, mode.physicalWidth, mode.physicalHeight, mode.refreshRate)
+            }
+            val target = preferredTvMode(current.physicalWidth, current.physicalHeight, modes)
+            val modeId = target?.id ?: 0
+            if (attrs.preferredDisplayModeId == modeId) return
+            attrs.preferredDisplayModeId = modeId
+        } else {
+            val rate = display.supportedRefreshRates.filter { it.isFinite() && it > 60f }.maxOrNull() ?: 0f
+            if (attrs.preferredRefreshRate == rate) return
+            attrs.preferredRefreshRate = rate
+        }
+        window.attributes = attrs
     }
 
     fun requestApplyInsets(activity: Activity) {
