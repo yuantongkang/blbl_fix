@@ -10,16 +10,14 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
-import org.brotli.dec.BrotliInputStream
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 
 class LiveMessageClient(
     private val roomId: Long,
@@ -185,7 +183,7 @@ class LiveMessageClient(
                 JSONObject()
                     .put("uid", uid)
                     .put("roomid", roomId)
-                    .put("protover", 3) // allow brotli/zlib packets
+                    .put("protover", PROTO_ZLIB)
                     .put("platform", "web")
                     .put("type", 2)
                     .put("key", token)
@@ -239,26 +237,11 @@ class LiveMessageClient(
     }
 
     private fun handlePacketBytes(bytes: ByteArray) {
-        parsePackets(bytes).forEach { packet ->
-            when (packet.op) {
-                OP_MESSAGE -> {
-                    val payload =
-                        when (packet.ver) {
-                            0, 1 -> packet.body
-                            2 -> inflateZlib(packet.body)
-                            3 -> inflateBrotli(packet.body)
-                            else -> null
-                        } ?: return@forEach
-
-                    // For compressed packets, the payload contains nested packets.
-                    if (packet.ver == 2 || packet.ver == 3) {
-                        handlePacketBytes(payload)
-                    } else {
-                        handleJsonMessage(payload)
-                    }
-                }
+        decodeLivePackets(bytes) { op, body ->
+            when (op) {
+                OP_MESSAGE -> handleJsonMessage(body)
                 OP_AUTH_REPLY -> {
-                    val text = packet.body.toString(Charsets.UTF_8).trim()
+                    val text = body.toString(Charsets.UTF_8).trim()
                     val code = runCatching { JSONObject(text).optInt("code", -1) }.getOrDefault(-1)
                     if (code == 0) {
                         authed = true
@@ -334,35 +317,11 @@ class LiveMessageClient(
         }
     }
 
-    private data class Packet(
-        val ver: Int,
-        val op: Int,
-        val body: ByteArray,
-    )
-
-    private fun parsePackets(bytes: ByteArray): List<Packet> {
-        val out = ArrayList<Packet>(4)
-        var off = 0
-        while (off + 16 <= bytes.size) {
-            val packetLen = readInt(bytes, off)
-            if (packetLen <= 0 || off + packetLen > bytes.size) break
-            val headerLen = readShort(bytes, off + 4)
-            val ver = readShort(bytes, off + 6)
-            val op = readInt(bytes, off + 8)
-            val bodyOff = off + headerLen
-            val bodyLen = (packetLen - headerLen).coerceAtLeast(0)
-            val body = if (bodyLen > 0 && bodyOff + bodyLen <= bytes.size) bytes.copyOfRange(bodyOff, bodyOff + bodyLen) else ByteArray(0)
-            out.add(Packet(ver = ver, op = op, body = body))
-            off += packetLen
-        }
-        return out
-    }
-
     private fun buildPacket(op: Int, ver: Int, body: ByteArray): ByteArray {
-        val total = 16 + body.size
+        val total = HEADER_SIZE + body.size
         val buf = ByteBuffer.allocate(total).order(ByteOrder.BIG_ENDIAN)
         buf.putInt(total)
-        buf.putShort(16)
+        buf.putShort(HEADER_SIZE.toShort())
         buf.putShort(ver.toShort())
         buf.putInt(op)
         buf.putInt(seq++)
@@ -370,54 +329,41 @@ class LiveMessageClient(
         return buf.array()
     }
 
-    private fun readInt(bytes: ByteArray, offset: Int): Int {
-        return ByteBuffer.wrap(bytes, offset, 4).order(ByteOrder.BIG_ENDIAN).int
-    }
-
-    private fun readShort(bytes: ByteArray, offset: Int): Int {
-        return ByteBuffer.wrap(bytes, offset, 2).order(ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF
-    }
-
-    private fun inflateZlib(bytes: ByteArray): ByteArray? {
-        if (bytes.isEmpty()) return ByteArray(0)
-        val inflater = Inflater()
-        inflater.setInput(bytes)
-        val out = ByteArrayOutputStream(bytes.size * 2)
-        val buf = ByteArray(8 * 1024)
-        return try {
-            while (!inflater.finished() && !inflater.needsInput()) {
-                val n = inflater.inflate(buf)
-                if (n <= 0) break
-                out.write(buf, 0, n)
-            }
-            out.toByteArray()
-        } catch (t: Throwable) {
-            null
-        } finally {
-            inflater.end()
-        }
-    }
-
-    private fun inflateBrotli(bytes: ByteArray): ByteArray? {
-        if (bytes.isEmpty()) return ByteArray(0)
-        return runCatching {
-            BrotliInputStream(ByteArrayInputStream(bytes)).use { input ->
-                val out = ByteArrayOutputStream(bytes.size * 2)
-                val buf = ByteArray(8 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
-            }
-        }.getOrNull()
-    }
-
     companion object {
         private const val OP_HEARTBEAT = 2
-        private const val OP_MESSAGE = 5
         private const val OP_AUTH = 7
-        private const val OP_AUTH_REPLY = 8
+    }
+}
+
+private const val OP_MESSAGE = 5
+private const val OP_AUTH_REPLY = 8
+private const val PROTO_ZLIB = 2
+private const val HEADER_SIZE = 16
+
+internal fun decodeLivePackets(bytes: ByteArray, onPacket: (Int, ByteArray) -> Unit) {
+    val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+    while (buffer.remaining() >= HEADER_SIZE) {
+        val start = buffer.position()
+        val length = buffer.int
+        val headerSize = buffer.short.toInt() and 0xffff
+        val version = buffer.short.toInt() and 0xffff
+        val op = buffer.int
+        if (headerSize !in HEADER_SIZE..length || length > bytes.size - start) return
+        val bodyStart = start + headerSize
+        val end = start + length
+        buffer.position(end)
+        when {
+            op == OP_MESSAGE && version == PROTO_ZLIB -> {
+                val input = bytes.inputStream(bodyStart, end - bodyStart)
+                val payload = try {
+                    InflaterInputStream(input).use { it.readBytes() }
+                } catch (_: IOException) {
+                    continue
+                }
+                decodeLivePackets(payload, onPacket)
+            }
+            op == OP_AUTH_REPLY || (op == OP_MESSAGE && version in 0..1) ->
+                onPacket(op, bytes.copyOfRange(bodyStart, end))
+        }
     }
 }

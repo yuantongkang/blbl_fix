@@ -15,8 +15,8 @@ import blbl.cat3399.core.ui.cloneInUserScale
 import blbl.cat3399.databinding.ActivityQrLoginBinding
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
-import com.google.zxing.MultiFormatWriter
 import com.google.zxing.common.BitMatrix
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -260,7 +260,7 @@ class QrLoginActivity : BaseActivity() {
 
     private fun makeQr(text: String, size: Int): Bitmap {
         val hints = mapOf(EncodeHintType.MARGIN to 0)
-        val matrix: BitMatrix = MultiFormatWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
+        val matrix: BitMatrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
         val pixels = IntArray(size * size)
         for (y in 0 until size) {
             val offset = y * size

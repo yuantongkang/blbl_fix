@@ -101,6 +101,7 @@ protobuf {
             task.plugins {
                 register("grpc") {
                     option("lite")
+                    option("@generated=omit")
                 }
             }
         }
@@ -122,7 +123,6 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("org.brotli:dec:0.1.2")
 
     implementation("androidx.media3:media3-exoplayer:1.8.0")
     implementation("androidx.media3:media3-exoplayer-dash:1.8.0")
@@ -134,7 +134,6 @@ dependencies {
     implementation("io.grpc:grpc-okhttp:1.72.0")
     implementation("io.grpc:grpc-protobuf-lite:1.72.0")
     implementation("io.grpc:grpc-stub:1.72.0")
-    compileOnly("javax.annotation:javax.annotation-api:1.3.2")
     implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
