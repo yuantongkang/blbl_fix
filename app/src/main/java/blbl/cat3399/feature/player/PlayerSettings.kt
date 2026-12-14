@@ -10,7 +10,6 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
 import androidx.recyclerview.widget.RecyclerView
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.ExoPlayer
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.net.BiliClient
 import blbl.cat3399.core.prefs.AppPrefs
@@ -22,11 +21,12 @@ import blbl.cat3399.feature.player.danmaku.DanmakuLaneDensity
 import blbl.cat3399.feature.player.danmaku.DanmakuSessionSettings
 import blbl.cat3399.feature.player.engine.BlblPlayerEngine
 import blbl.cat3399.feature.player.engine.ExoPlayerEngine
-import blbl.cat3399.feature.player.engine.IjkPlayerPluginUi
 import blbl.cat3399.feature.player.engine.PlayerEngineKind
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 internal object PlayerSettingKeys {
@@ -201,7 +201,7 @@ internal fun PlayerActivity.applyResolutionSetting(qn: Int) {
             "prefEnabled=${session.seamlessQualitySwitchEnabled} runtimeDisabled=$seamlessQualitySwitchDisabledForPlayback " +
             "pos=${engine?.currentPosition ?: -1L} buffered=${engine?.bufferedPosition ?: -1L}",
     )
-    val accepted = engine?.selectVideoQuality(qn) == true
+    val accepted = streamReloadJob?.isActive != true && engine?.selectVideoQuality(qn) == true
     AppLog.i("QualitySwitch", "selection result qn=$qn accepted=$accepted seamlessSource=${engine?.isSeamlessQualitySource == true}")
     if (accepted) {
         refreshSettingsPanel()
@@ -214,7 +214,7 @@ internal fun PlayerActivity.applyResolutionSetting(qn: Int) {
         refreshSettingsPanel()
         return
     }
-    reloadStream(keepPosition = true, reason = "quality_select_rejected_qn_$qn")
+    reloadStream(keepPosition = true, autoPlay = engine?.playWhenReady ?: true, reason = "quality_select_rejected_qn_$qn")
     refreshSettingsPanel()
 }
 
@@ -230,7 +230,7 @@ internal fun PlayerActivity.applyAudioTrackSetting(id: Int) {
     if (shouldPersistPlayerSettingsToGlobal()) {
         BiliClient.prefs.playerPreferredAudioId = id
     }
-    reloadStream(keepPosition = true)
+    reloadStream(keepPosition = true, autoPlay = player?.playWhenReady ?: true)
     refreshSettingsPanel()
 }
 
@@ -269,25 +269,19 @@ private fun PlayerActivity.applyPlayerEngineSetting(picked: PlayerEngineKind) {
     )
 }
 
-internal fun PlayerActivity.applySubtitleEnabledSetting(
-    enabled: Boolean,
-    exo: ExoPlayer,
-) {
+internal fun PlayerActivity.applySubtitleEnabledSetting(enabled: Boolean) {
     applySessionSettingValue(
         value = enabled,
         updateSession = { copy(subtitleEnabled = it) },
         syncToGlobal = { subtitleEnabledDefault = it },
         afterApplied = {
-            applySubtitleEnabled(exo)
+            applySubtitleEnabled()
             updateSubtitleButton()
         },
     )
 }
 
-internal fun PlayerActivity.applySubtitleLanguageSetting(
-    pickedCode: String,
-    exo: ExoPlayer,
-) {
+internal fun PlayerActivity.applySubtitleLanguageSetting(pickedCode: String) {
     val normalized = pickedCode.trim().ifBlank { "auto" }
     val defaultCode = defaultSubtitleLangCode()
     session =
@@ -300,14 +294,25 @@ internal fun PlayerActivity.applySubtitleLanguageSetting(
         BiliClient.prefs.subtitlePreferredLang = normalized
     }
     refreshSettingsPanel()
-    lifecycleScope.launch {
-        subtitleConfig = buildSubtitleConfigFromCurrentSelection(bvid = currentBvid, cid = currentCid)
+    if (subtitleItems.isEmpty()) {
+        if (!subtitleAvailabilityKnown && subtitleLoadJob?.isActive != true) loadAndEnableSubtitlesOnDemand()
+        return
+    }
+    val token = autoResumeToken
+    val bvid = currentBvid
+    val cid = currentCid
+    subtitleLoadJob?.cancel()
+    subtitleLoadJob = lifecycleScope.launch {
+        val config = withContext(Dispatchers.IO) { buildSubtitleConfigFromCurrentSelection(bvid, cid) }
+        if (token != autoResumeToken || bvid != currentBvid || cid != currentCid) return@launch
+        subtitleConfig = config
         subtitleAvailabilityKnown = true
         subtitleAvailable = subtitleConfig != null
-        applySubtitleEnabled(exo)
+        applySubtitleEnabled()
         updateSubtitleButton()
         refreshSettingsPanel()
-        reloadStream(keepPosition = true)
+        val engine = player as? ExoPlayerEngine ?: return@launch
+        reloadStream(keepPosition = true, autoPlay = engine.playWhenReady)
     }
 }
 
@@ -337,14 +342,7 @@ internal fun PlayerActivity.handleSettingsItemClick(item: PlayerSettingsAdapter.
         PlayerSettingKeys.AUDIO_BALANCE -> showAudioBalanceDialog()
         PlayerSettingKeys.PLAYBACK_MODE -> showPlaybackModeDialog()
         PlayerSettingKeys.SUBTITLE_MENU -> showSubtitleSettingsMenu()
-        PlayerSettingKeys.SUBTITLE_ENABLED -> {
-            val exo = (player as? ExoPlayerEngine)?.exoPlayer
-            if (exo == null) {
-                AppToast.show(this, "当前播放器内核不支持字幕")
-                return
-            }
-            toggleSubtitles(exo)
-        }
+        PlayerSettingKeys.SUBTITLE_ENABLED -> toggleSubtitles()
 
         PlayerSettingKeys.SUBTITLE_LANG -> showSubtitleLangDialog()
         PlayerSettingKeys.SUBTITLE_TEXT_SIZE -> showSubtitleTextSizeDialog()
@@ -585,7 +583,8 @@ private fun PlayerActivity.playerEngineSubtitle(): String {
     }
 }
 
-private fun PlayerActivity.restartForEngineSwitch(picked: PlayerEngineKind) {
+internal fun PlayerActivity.restartForEngineSwitch(picked: PlayerEngineKind) {
+    if (isFinishing || isDestroyed) return
     val engine = player ?: return
 
     val resumePosMs = engine.currentPosition.coerceAtLeast(0L)
@@ -608,6 +607,7 @@ private fun PlayerActivity.restartForEngineSwitch(picked: PlayerEngineKind) {
         }
 
     startActivity(restart)
+    pageListToken = null
     finish()
 }
 
@@ -622,13 +622,11 @@ internal fun PlayerActivity.showPlayerEngineDialog() {
     ) { which, _ ->
         val picked = if (which == 1) PlayerEngineKind.IjkPlayer else PlayerEngineKind.ExoPlayer
         if (picked == currentKind) return@showSettingsSingleChoiceDialog
-        if (picked == PlayerEngineKind.IjkPlayer) {
-            IjkPlayerPluginUi.ensureInstalled(this) {
-                applyPlayerEngineSetting(picked)
-            }
-        } else {
-            applyPlayerEngineSetting(picked)
+        if (picked != picked.availableFor(session.audioBalanceLevel)) {
+            AppToast.show(this, "切换到 IjkPlayer 前请先关闭音频平衡")
+            return@showSettingsSingleChoiceDialog
         }
+        applyPlayerEngineSetting(picked)
     }
 }
 
@@ -753,7 +751,7 @@ internal fun PlayerActivity.showCodecDialog() {
             value = selected,
             updateSession = { copy(preferCodec = it) },
             syncToGlobal = { playerPreferredCodec = it },
-            afterApplied = { reloadStream(keepPosition = true) },
+            afterApplied = { reloadStream(keepPosition = true, autoPlay = player?.playWhenReady ?: true) },
         )
     }
 }
@@ -796,8 +794,9 @@ internal fun PlayerActivity.showAudioBalanceDialog() {
                 if (engine is ExoPlayerEngine) {
                     engine.setAudioBalanceLevel(nextLevel)
                     AppToast.show(this, "音频平衡：${nextLevel.label}")
-                } else {
-                    AppToast.show(this, "当前播放器内核不支持音频平衡")
+                } else if (nextLevel != AudioBalanceLevel.Off) {
+                    AppToast.show(this, "已切换到 ExoPlayer 使用音频平衡")
+                    restartForEngineSwitch(PlayerEngineKind.ExoPlayer)
                 }
             },
         )
@@ -879,11 +878,6 @@ internal fun PlayerActivity.resolveSubtitleLang(code: String): String {
 }
 
 internal fun PlayerActivity.showSubtitleLangDialog() {
-    val exo = (player as? ExoPlayerEngine)?.exoPlayer
-    if (exo == null) {
-        AppToast.show(this, "当前播放器内核不支持字幕")
-        return
-    }
     if (subtitleItems.isEmpty()) {
         AppToast.show(this, "该视频暂无字幕")
         return
@@ -912,7 +906,7 @@ internal fun PlayerActivity.showSubtitleLangDialog() {
                 chosen.startsWith("自动") -> "auto"
                 else -> subtitleItems.firstOrNull { it.lanDoc == chosen }?.lan ?: subtitleItems.first().lan
             }
-        applySubtitleLanguageSetting(pickedCode, exo)
+        applySubtitleLanguageSetting(pickedCode)
     }
 }
 
@@ -976,13 +970,13 @@ internal fun PlayerActivity.showSubtitleBackgroundOpacityDialog() {
 }
 
 internal fun PlayerActivity.configureSubtitleView() {
-    val subtitleView = binding.playerView.findViewById<SubtitleView>(androidx.media3.ui.R.id.exo_subtitles) ?: return
+    val subtitleView = binding.playerView.subtitleView ?: return
     applySubtitleStyle(subtitleView)
     applySubtitleTextSize()
 }
 
 internal fun PlayerActivity.applySubtitleStyle() {
-    val subtitleView = binding.playerView.findViewById<SubtitleView>(androidx.media3.ui.R.id.exo_subtitles) ?: return
+    val subtitleView = binding.playerView.subtitleView ?: return
     applySubtitleStyle(subtitleView)
 }
 
@@ -1042,7 +1036,7 @@ private fun PlayerActivity.applySubtitlePaddingFraction(subtitleView: SubtitleVi
 }
 
 internal fun PlayerActivity.applySubtitleTextSize() {
-    val subtitleView = binding.playerView.findViewById<SubtitleView>(androidx.media3.ui.R.id.exo_subtitles) ?: return
+    val subtitleView = binding.playerView.subtitleView ?: return
     val sizeSp =
         session.subtitleTextSizeSp
             .let { if (it.isFinite()) it else 26f }

@@ -2,8 +2,11 @@ package blbl.cat3399.feature.player.engine
 
 import android.content.Context
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import blbl.cat3399.BuildConfig
 import blbl.cat3399.core.api.video.VideoMediaRequestProfile
@@ -41,10 +44,12 @@ internal class IjkPlayerEngine(
     private var videoSurface: Surface? = null
 
     private var source: PlaybackSource? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var sourceReady = false
     private var nativeHttpEventCount: Int = 0
 
     override val kind: PlayerEngineKind = PlayerEngineKind.IjkPlayer
-    override val capabilities: EngineCapabilities = EngineCapabilities(subtitlesSupported = false)
+    override val capabilities: EngineCapabilities = EngineCapabilities(subtitlesSupported = true)
 
     override val playbackState: Int
         get() = playbackStateInternal
@@ -180,7 +185,23 @@ internal class IjkPlayerEngine(
             runCatching { p.setLooping(repeatModeInternal == Player.REPEAT_MODE_ONE) }
         }
 
+    override fun selectVideoQuality(qn: Int): Boolean {
+        val vod = source as? PlaybackSource.Vod ?: return false
+        if (!vod.seamlessQualitySwitchEnabled || !prepared) return false
+        val dash = vod.playable as? Playable.Dash ?: return false
+        if (dash.qn == qn) return true
+        val selected = dash.withIjkQuality(qn) ?: return false
+        setSource(vod.copy(playable = selected, initialPositionMs = currentPosition))
+        prepare()
+        return true
+    }
+
+    val currentDash: Playable.Dash?
+        get() = (source as? PlaybackSource.Vod)?.playable as? Playable.Dash
+
     override fun setSource(source: PlaybackSource) {
+        mainHandler.removeCallbacksAndMessages(null)
+        sourceReady = false
         this.source = source
         nativeHttpEventCount = 0
         prepared = false
@@ -192,13 +213,16 @@ internal class IjkPlayerEngine(
         updateState(Player.STATE_IDLE)
 
         runCatching { ensurePlayer() }.onFailure { t ->
-            listeners.forEach { it.onPlayerError(t) }
+            reportFailure(t)
             return
         }
 
         val p = ijk ?: return
         val dataSource = source
-        runCatching { p.reset() }.onFailure { AppLog.w("IjkEngine", "reset failed", it) }
+        runCatching { p.reset() }.onFailure {
+            reportFailure(it)
+            return
+        }
         prepared = false
         buffering = false
         preparing = false
@@ -277,8 +301,32 @@ internal class IjkPlayerEngine(
                     }
                 }
             }
+            sourceReady = true
         } catch (t: Throwable) {
-            listeners.forEach { it.onPlayerError(t) }
+            reportFailure(t)
+        }
+    }
+
+    private fun reportFailure(error: Throwable) {
+        val vod = source as? PlaybackSource.Vod
+        val position = runCatching { currentPosition }.getOrDefault(0L)
+        val resumeMs = if (prepared) position else visibleSeekPositionMs ?: vod?.initialPositionMs ?: 0L
+        sourceReady = false
+        prepared = false
+        preparing = false
+        buffering = false
+        prepareRequested = false
+        updateState(Player.STATE_IDLE)
+        markVisibleSeekPosition(resumeMs, clearsOnFirstFrame = false)
+        mainHandler.removeCallbacksAndMessages(null)
+        mainHandler.post {
+            val backup = if (error is PlaybackException && error.isIjkNetworkError()) vod?.playable?.nextIjkCdn() else null
+            if (vod != null && backup != null) {
+                setSource(vod.copy(playable = backup, initialPositionMs = resumeMs))
+                prepare()
+            } else {
+                listeners.forEach { it.onPlayerError(error) }
+            }
         }
     }
 
@@ -315,6 +363,8 @@ internal class IjkPlayerEngine(
     }
 
     override fun stop() {
+        mainHandler.removeCallbacksAndMessages(null)
+        sourceReady = false
         val p = ijk ?: return
         runCatching { p.stop() }
         prepared = false
@@ -327,6 +377,8 @@ internal class IjkPlayerEngine(
     }
 
     override fun release() {
+        mainHandler.removeCallbacksAndMessages(null)
+        sourceReady = false
         source = null
         playWhenReadyInternal = false
         prepared = false
@@ -435,21 +487,17 @@ internal class IjkPlayerEngine(
 
     private fun ensurePlayer() {
         if (ijk != null) return
-        val libLoader = IjkPlayerPlugin.libLoaderOrNull(appContext) ?: throw IjkPluginNotInstalledException()
-        runCatching { IjkMediaPlayer.loadLibrariesOnce(libLoader) }
-            .onFailure { t ->
-                AppLog.w("IjkEngine", "loadLibrariesOnce failed", t)
-                throw t
-            }
+        IjkMediaPlayer.loadLibrariesOnce { name -> System.loadLibrary(name) }
         runCatching { IjkMediaPlayer.native_profileBegin("libijkplayer.so") }
         ijk =
-            runCatching { IjkMediaPlayer(libLoader) }
+            runCatching { IjkMediaPlayer() }
                 .getOrElse { t ->
                     AppLog.w("IjkEngine", "create IjkMediaPlayer failed", t)
                     throw t
                 }.also { p ->
             p.setOnPreparedListener(
                 IMediaPlayer.OnPreparedListener {
+                    if (!sourceReady || !preparing) return@OnPreparedListener
                     prepared = true
                     buffering = false
                     preparing = false
@@ -470,6 +518,7 @@ internal class IjkPlayerEngine(
             )
             p.setOnCompletionListener(
                 IMediaPlayer.OnCompletionListener {
+                    if (!sourceReady) return@OnCompletionListener
                     prepared = true
                     buffering = false
                     preparing = false
@@ -480,18 +529,16 @@ internal class IjkPlayerEngine(
             )
             p.setOnErrorListener(
                 IMediaPlayer.OnErrorListener { _, what, extra ->
-                    val e = IjkPlayerErrorException(what = what, extra = extra)
-                    prepared = false
-                    buffering = false
-                    preparing = false
-                    clearVisibleSeekPosition()
-                    updateState(Player.STATE_IDLE)
-                    listeners.forEach { it.onPlayerError(e) }
+                    if (sourceReady) {
+                        val error = PlaybackException("IjkPlayer 播放失败（$what，$extra）", null, ijkPlaybackErrorCode(what, extra))
+                        reportFailure(error)
+                    }
                     true
                 },
             )
             p.setOnInfoListener(
                 IMediaPlayer.OnInfoListener { _, what, _ ->
+                    if (!sourceReady) return@OnInfoListener false
                     when (what) {
                         IMediaPlayer.MEDIA_INFO_BUFFERING_START -> {
                             buffering = true
@@ -506,6 +553,11 @@ internal class IjkPlayerEngine(
 
                         IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
                             if (visibleSeekClearsOnFirstFrame) clearVisibleSeekPosition()
+                            when (val playable = (source as? PlaybackSource.Vod)?.playable) {
+                                is Playable.Dash -> listeners.forEach { it.onVideoTrackChanged(playable.qn, playable.codecid) }
+                                is Playable.VideoOnly -> listeners.forEach { it.onVideoTrackChanged(playable.qn, playable.codecid) }
+                                else -> Unit
+                            }
                             listeners.forEach { it.onRenderedFirstFrame() }
                         }
 
@@ -523,6 +575,7 @@ internal class IjkPlayerEngine(
             )
             p.setOnSeekCompleteListener(
                 IMediaPlayer.OnSeekCompleteListener {
+                    if (!sourceReady) return@OnSeekCompleteListener
                     listeners.forEach { it.onPositionDiscontinuity(currentPosition) }
                     settleSeekIfReady(p)
                 },
@@ -697,7 +750,7 @@ internal class IjkPlayerEngine(
         if (prepared) return
         if (preparing) return
         if (!prepareRequested) return
-        if (source == null) return
+        if (!sourceReady) return
         if (videoSurface == null) {
             // MediaCodec path requires a valid Surface; defer prepare until surface is attached.
             if (playbackStateInternal != Player.STATE_BUFFERING) {
@@ -709,13 +762,7 @@ internal class IjkPlayerEngine(
 
         preparing = true
         updateState(Player.STATE_BUFFERING)
-        runCatching { p.prepareAsync() }
-            .onFailure { t ->
-                preparing = false
-                clearVisibleSeekPosition()
-                updateState(Player.STATE_IDLE)
-                listeners.forEach { it.onPlayerError(t) }
-            }
+        runCatching { p.prepareAsync() }.onFailure { reportFailure(it) }
     }
 
     @Throws(IOException::class)
@@ -768,13 +815,6 @@ internal class IjkPlayerEngine(
             md5.forEach { b -> append(String.format(Locale.US, "%02x", b)) }
         }
     }
-
-    internal class IjkPluginNotInstalledException : RuntimeException("IjkPlayer 插件未安装，请先下载插件或切回 ExoPlayer")
-
-    private class IjkPlayerErrorException(
-        val what: Int,
-        val extra: Int,
-    ) : RuntimeException("IjkMediaPlayer error what=$what extra=$extra")
 
     private companion object {
         private const val MAX_BUFFERED_FORWARD_ESTIMATE_MS: Long = 5 * 60_000L

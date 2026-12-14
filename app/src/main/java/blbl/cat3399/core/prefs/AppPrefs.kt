@@ -365,7 +365,7 @@ class AppPrefs(context: Context) {
 
     var playerEngineKind: String
         get() {
-            val raw = prefs.getString(KEY_PLAYER_ENGINE_KIND, PLAYER_ENGINE_EXO) ?: PLAYER_ENGINE_EXO
+            val raw = prefs.getString(KEY_PLAYER_ENGINE_KIND, null) ?: return PLAYER_ENGINE_IJK
             val v = raw.trim()
             return when (v) {
                 PLAYER_ENGINE_EXO,

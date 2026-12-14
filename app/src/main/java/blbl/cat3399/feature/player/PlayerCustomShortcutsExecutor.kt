@@ -9,7 +9,6 @@ import blbl.cat3399.core.prefs.PlayerCustomShortcutAction
 import blbl.cat3399.core.prefs.PlayerCustomShortcutTrigger
 import blbl.cat3399.core.prefs.PlayerCustomShortcutsStore
 import blbl.cat3399.core.prefs.PlayerPlaybackModes
-import blbl.cat3399.feature.player.engine.ExoPlayerEngine
 import java.util.Locale
 import java.util.WeakHashMap
 import kotlin.math.abs
@@ -168,20 +167,19 @@ private fun PlayerActivity.applyPlayerCustomShortcut(keyCode: Int, action: Playe
 
         PlayerCustomShortcutAction.ToggleSubtitles -> {
             val engine = player ?: return showSeekHint("字幕：未就绪", hold = false)
-            val exo = (engine as? ExoPlayerEngine)?.exoPlayer
-            if (exo == null) {
+            if (!engine.capabilities.subtitlesSupported) {
                 showSeekHint("字幕：当前内核不支持", hold = false)
                 return
             }
             if (!subtitleAvailabilityKnown) {
-                toggleSubtitles(exo)
+                toggleSubtitles()
                 return
             }
             if (!subtitleAvailable) {
                 showSeekHint("字幕：暂无", hold = false)
                 return
             }
-            toggleSubtitles(exo)
+            toggleSubtitles()
             val state = if (session.subtitleEnabled) "开" else "关"
             showSeekHint("字幕：$state", hold = false)
         }
@@ -275,7 +273,7 @@ private fun PlayerActivity.applyPlayerCustomShortcut(keyCode: Int, action: Playe
                 value = next,
                 updateSession = { copy(preferCodec = it) },
                 syncToGlobal = { playerPreferredCodec = it },
-                afterApplied = { reloadStream(keepPosition = true) },
+                afterApplied = { reloadStream(keepPosition = true, autoPlay = player?.playWhenReady ?: true) },
             )
             showSeekHint("视频编码：$next", hold = false)
         }
@@ -302,8 +300,7 @@ private fun PlayerActivity.applyPlayerCustomShortcut(keyCode: Int, action: Playe
 
         is PlayerCustomShortcutAction.SetSubtitleLang -> {
             val engine = player ?: return showSeekHint("字幕：未就绪", hold = false)
-            val exo = (engine as? ExoPlayerEngine)?.exoPlayer
-            if (exo == null) {
+            if (!engine.capabilities.subtitlesSupported) {
                 showSeekHint("字幕：当前内核不支持", hold = false)
                 return
             }
@@ -328,7 +325,7 @@ private fun PlayerActivity.applyPlayerCustomShortcut(keyCode: Int, action: Playe
                     memory.subtitleLangOverridePrevByKey[keyCode] = currentCode
                     targetCode
                 }
-            applySubtitleLanguageSetting(nextCode ?: targetCode, exo)
+            applySubtitleLanguageSetting(nextCode ?: targetCode)
             showSeekHint("字幕语言：${subtitleLangHintText(resolvedSubtitleLangCode())}", hold = false)
         }
 

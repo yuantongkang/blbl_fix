@@ -26,7 +26,6 @@ import blbl.cat3399.core.api.BiliApi
 import blbl.cat3399.core.log.AppLog
 import blbl.cat3399.core.log.CrashTracker
 import blbl.cat3399.core.net.BiliClient
-import blbl.cat3399.core.prefs.AppPrefs
 import blbl.cat3399.core.tv.RemoteKeys
 import blbl.cat3399.core.ui.AppToast
 import blbl.cat3399.core.ui.BaseActivity
@@ -44,8 +43,6 @@ import blbl.cat3399.databinding.ActivityMainBinding
 import blbl.cat3399.databinding.DialogUserInfoBinding
 import blbl.cat3399.feature.following.FollowingListActivity
 import blbl.cat3399.feature.login.QrLoginActivity
-import blbl.cat3399.feature.player.engine.IjkPlayerPlugin
-import blbl.cat3399.feature.player.engine.IjkPlayerPluginUi
 import blbl.cat3399.feature.settings.SettingsActivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -71,9 +68,7 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
     private var focusListener: ViewTreeObserver.OnGlobalFocusChangeListener? = null
     private var disclaimerPopup: PopupHandle? = null
     private var crashPromptPopup: PopupHandle? = null
-    private var ijkKernelPromptPopup: PopupHandle? = null
     private var autoUpdatePromptPopup: PopupHandle? = null
-    private var ijkKernelPromptShown: Boolean = false
     private var autoUpdateCheckStarted: Boolean = false
     private var autoUpdatePromptShownVersion: String? = null
     private var pendingAutoUpdate: ApkUpdater.RemoteUpdate? = null
@@ -219,7 +214,6 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
             }
         }
         showLastCrashPromptIfNeeded()
-        showIjkKernelUpdatePromptIfNeeded()
         showAutoUpdatePromptIfReady()
     }
 
@@ -886,7 +880,7 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
                     disclaimerPopup = null
                     if (!BiliClient.prefs.disclaimerAccepted && !isChangingConfigurations) finish()
                     maybeStartAutoUpdateCheck()
-                    showIjkKernelUpdatePromptIfNeeded()
+                    showAutoUpdatePromptIfReady()
                 },
             )
     }
@@ -910,53 +904,6 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
                 onPositive = { startActivity(Intent(this, SettingsActivity::class.java)) },
                 onDismiss = {
                     crashPromptPopup = null
-                    showIjkKernelUpdatePromptIfNeeded()
-                },
-            )
-    }
-
-    private fun showIjkKernelUpdatePromptIfNeeded() {
-        if (ijkKernelPromptShown) {
-            showAutoUpdatePromptIfReady()
-            return
-        }
-        if (!BiliClient.prefs.disclaimerAccepted) return
-        if (BiliClient.prefs.playerEngineKind != AppPrefs.PLAYER_ENGINE_IJK) {
-            showAutoUpdatePromptIfReady()
-            return
-        }
-        if (disclaimerPopup?.isShowing == true) return
-        if (crashPromptPopup?.isShowing == true) return
-        if (ijkKernelPromptPopup?.isShowing == true) return
-
-        val status = IjkPlayerPlugin.status(this)
-        val (title, message) =
-            when (status) {
-                IjkPlayerPlugin.InstallStatus.NeedsUpdate ->
-                    "播放器内核需要更新" to "当前默认播放器内核是 IjkPlayer，本地内核不是当前应用要求的最新版。更新前不会加载旧 IjkPlayer 内核。"
-
-                IjkPlayerPlugin.InstallStatus.NotInstalled ->
-                    "播放器内核未安装" to "当前默认播放器内核是 IjkPlayer，需要先下载播放器内核。"
-
-                else -> {
-                    showAutoUpdatePromptIfReady()
-                    return
-                }
-            }
-
-        ijkKernelPromptShown = true
-        ijkKernelPromptPopup =
-            AppPopup.confirm(
-                context = this,
-                title = title,
-                message = message,
-                positiveText = "立即更新",
-                negativeText = "稍后",
-                onPositive = {
-                    IjkPlayerPluginUi.ensureInstalled(this) {}
-                },
-                onDismiss = {
-                    ijkKernelPromptPopup = null
                     showAutoUpdatePromptIfReady()
                 },
             )
@@ -989,7 +936,6 @@ class MainActivity : BaseActivity(), SidebarFocusHost {
         if (!BiliClient.prefs.disclaimerAccepted) return
         if (disclaimerPopup?.isShowing == true) return
         if (crashPromptPopup?.isShowing == true) return
-        if (ijkKernelPromptPopup?.isShowing == true) return
         if (autoUpdatePromptPopup?.isShowing == true) return
 
         val update = pendingAutoUpdate ?: return

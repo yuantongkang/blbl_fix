@@ -73,8 +73,6 @@ import blbl.cat3399.feature.player.danmaku.DanmakuFontWeight
 import blbl.cat3399.feature.player.danmaku.DanmakuLaneDensity
 import blbl.cat3399.feature.player.engine.BlblPlayerEngine
 import blbl.cat3399.feature.player.engine.ExoPlayerEngine
-import blbl.cat3399.feature.player.engine.IjkPlayerPlugin
-import blbl.cat3399.feature.player.engine.IjkPlayerPluginUi
 import blbl.cat3399.feature.player.engine.IjkPlayerEngine
 import blbl.cat3399.feature.player.engine.LiveHlsDebugInfo
 import blbl.cat3399.feature.player.engine.PlayerEngineKind
@@ -284,24 +282,8 @@ class LivePlayerActivity : BaseActivity() {
         setupUpQuickCard()
         binding.btnBack.setOnClickListener { finish() }
 
-        val desiredEngineKind = session.engineKind
-        val engineKind =
-            if (desiredEngineKind == PlayerEngineKind.IjkPlayer && !IjkPlayerPlugin.isInstalled(this)) {
-                val status = IjkPlayerPlugin.status(this)
-                val text =
-                    if (status == IjkPlayerPlugin.InstallStatus.NeedsUpdate) {
-                        "IjkPlayer 插件需要更新，已临时使用 ExoPlayer"
-                    } else {
-                        "IjkPlayer 插件未安装，已临时使用 ExoPlayer"
-                    }
-                AppToast.showLong(this, text)
-                IjkPlayerPluginUi.ensureInstalled(this) {
-                    if (!isFinishing && !isDestroyed) recreate()
-                }
-                PlayerEngineKind.ExoPlayer
-            } else {
-                desiredEngineKind
-            }
+        val balance = AudioBalanceLevel.fromPrefValue(prefs.playerAudioBalanceLevel)
+        val engineKind = session.engineKind.availableFor(balance)
         if (session.engineKind != engineKind) {
             session = session.copy(engineKind = engineKind)
         }
@@ -322,7 +304,7 @@ class LivePlayerActivity : BaseActivity() {
                         onLiveHlsDebugInfo = { info ->
                             liveHlsDebugInfo = info
                         },
-                        audioBalanceLevel = AudioBalanceLevel.fromPrefValue(prefs.playerAudioBalanceLevel),
+                        audioBalanceLevel = balance,
                     )
             }
         player = engine
@@ -384,6 +366,11 @@ class LivePlayerActivity : BaseActivity() {
                         return
                     }
                     resetBufferingOverlayState()
+                    if (engine.kind == PlayerEngineKind.IjkPlayer) {
+                        AppToast.show(this@LivePlayerActivity, "直播播放失败，正在切换到 ExoPlayer")
+                        restartForEngineSwitch(PlayerEngineKind.ExoPlayer)
+                        return
+                    }
                     if (playbackException != null) {
                         AppToast.show(this@LivePlayerActivity, "播放失败：${playbackException.errorCodeName}")
                         return
@@ -1094,8 +1081,9 @@ class LivePlayerActivity : BaseActivity() {
             if (engine is ExoPlayerEngine) {
                 engine.setAudioBalanceLevel(picked)
                 AppToast.show(this, "音频平衡：${picked.label}")
-            } else {
-                AppToast.show(this, "当前播放器内核不支持音频平衡")
+            } else if (picked != AudioBalanceLevel.Off) {
+                AppToast.show(this, "已切换到 ExoPlayer 使用音频平衡")
+                restartForEngineSwitch(PlayerEngineKind.ExoPlayer)
             }
             refreshSettings()
         }
@@ -1166,27 +1154,26 @@ class LivePlayerActivity : BaseActivity() {
         ) { which, _ ->
             val picked = if (which == 1) PlayerEngineKind.IjkPlayer else PlayerEngineKind.ExoPlayer
             if (picked == currentKind) return@singleChoice
-            fun doSwitch() {
-                val sessionJson = session.copy(engineKind = picked).toEngineSwitchJsonString()
-                val restart =
-                    Intent(this, LivePlayerActivity::class.java).apply {
-                        putExtra(EXTRA_ROOM_ID, roomId)
-                        putExtra(EXTRA_TITLE, roomTitle)
-                        putExtra(EXTRA_UNAME, roomUname)
-                        putExtra(EXTRA_ENGINE_SWITCH_SESSION_JSON, sessionJson)
-                    }
-                startActivity(restart)
-                finish()
+            val balance = AudioBalanceLevel.fromPrefValue(BiliClient.prefs.playerAudioBalanceLevel)
+            if (picked != picked.availableFor(balance)) {
+                AppToast.show(this, "切换到 IjkPlayer 前请先关闭音频平衡")
+                return@singleChoice
             }
-
-            if (picked == PlayerEngineKind.IjkPlayer) {
-                IjkPlayerPluginUi.ensureInstalled(this) {
-                    doSwitch()
-                }
-            } else {
-                doSwitch()
-            }
+            restartForEngineSwitch(picked)
         }
+    }
+
+    private fun restartForEngineSwitch(picked: PlayerEngineKind) {
+        if (isFinishing || isDestroyed) return
+        val sessionJson = session.copy(engineKind = picked).toEngineSwitchJsonString()
+        val restart = Intent(this, LivePlayerActivity::class.java).apply {
+            putExtra(EXTRA_ROOM_ID, roomId)
+            putExtra(EXTRA_TITLE, roomTitle)
+            putExtra(EXTRA_UNAME, roomUname)
+            putExtra(EXTRA_ENGINE_SWITCH_SESSION_JSON, sessionJson)
+        }
+        startActivity(restart)
+        finish()
     }
 
     private fun toggleControls() {
@@ -1491,17 +1478,10 @@ class LivePlayerActivity : BaseActivity() {
         val hasOrigin = originCount > 0
         val hasSigned = signedCount > 0
 
-        // Decide whether we should auto failover for this error:
-        // - For ExoPlayer errors, only on IO/network failures.
-        // - For other engines (Ijk), we only auto-switch while trying origin urls.
-        val shouldFailover =
-            when (error) {
-                is PlaybackException -> shouldAutoFailoverOnError(error)
-                else ->
-                    // Keep it conservative to avoid endless loops on non-network errors.
-                    hasSigned && hasOrigin && currentIndex < signedStartIndex
-            }
-        if (!shouldFailover) return false
+        if (error !is PlaybackException) return false
+        val unknownOriginFailure = player is IjkPlayerEngine && error.errorCode == PlaybackException.ERROR_CODE_UNSPECIFIED &&
+            hasSigned && hasOrigin && currentIndex < signedStartIndex
+        if (!shouldAutoFailoverOnError(error) && !unknownOriginFailure) return false
 
         val nowMs = SystemClock.elapsedRealtime()
         if (autoFailoverWindowStartAtMs <= 0L || nowMs - autoFailoverWindowStartAtMs > AUTO_FAILOVER_WINDOW_MS) {
@@ -1551,11 +1531,7 @@ class LivePlayerActivity : BaseActivity() {
 
         val fromOrder = lines[currentIndex].order
         val toOrder = lines[nextIndex].order
-        val errorLabel =
-            when (error) {
-                is PlaybackException -> error.errorCodeName
-                else -> error::class.java.simpleName
-            }
+        val errorLabel = error.errorCodeName
         AppLog.w("LivePlayer", "autoFailover error=$errorLabel line=$fromOrder -> $toOrder")
 
         autoFailoverSwitchCount += 1

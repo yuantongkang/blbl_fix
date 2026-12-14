@@ -17,8 +17,6 @@ import blbl.cat3399.core.util.parseBangumiRedirectUrl
 import blbl.cat3399.core.util.pgcAccessBadgeTextOf
 import blbl.cat3399.feature.my.BangumiDetailActivity
 import blbl.cat3399.feature.player.engine.BlblPlayerEngine
-import blbl.cat3399.feature.player.engine.ExoPlayerEngine
-import blbl.cat3399.feature.player.engine.PlayerEngineKind
 import blbl.cat3399.feature.player.engine.PlaybackSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -190,6 +188,8 @@ internal fun PlayerActivity.resetPlaybackStateForNewMedia(
     preservePartsList: Boolean,
 ) {
     cancelPlayUrlAutoRefresh(reason = "new_media")
+    streamReloadJob?.cancel()
+    streamReloadJob = null
     traceFirstFrameLogged = false
     startupEnhancementJob?.cancel()
     startupEnhancementJob = null
@@ -293,7 +293,7 @@ internal fun PlayerActivity.resetPlaybackStateForNewMedia(
     seamlessQualitySwitchDisabledForPlayback = false
     pendingResolutionSuccessHintQn = null
     engine.stop()
-    (engine as? ExoPlayerEngine)?.exoPlayer?.let { applySubtitleEnabled(it) }
+    applySubtitleEnabled()
     applyPlaybackMode(engine)
     updateSubtitleButton()
     updateDanmakuButton()
@@ -561,14 +561,9 @@ internal fun PlayerActivity.startPlayback(
                     subtitleAvailable = false
                 }
                 (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
-                (engine as? ExoPlayerEngine)?.exoPlayer?.let { applySubtitleEnabled(it) }
+                applySubtitleEnabled()
 
                 trace?.log("player:setSource:start", "kind=${engine.kind.prefValue}")
-                if (engine.kind == PlayerEngineKind.IjkPlayer && playable !is Playable.Dash) {
-                    startupJobs.forEach { it.cancel() }
-                    AppToast.showLong(this@startPlayback, "IjkPlayer 内核仅支持 DASH（音视频分离）流，请切回 ExoPlayer")
-                    return@launch
-                }
                 when (playable) {
                     is Playable.Dash -> {
                         lastPickedDash = playable

@@ -32,7 +32,6 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.ui.PlayerView
-import androidx.media3.ui.SubtitleView
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -40,7 +39,6 @@ import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
-import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -85,8 +83,6 @@ import blbl.cat3399.feature.player.engine.BlblPlayerEngine
 import blbl.cat3399.feature.player.engine.DashPlaybackCatalogResolver
 import blbl.cat3399.feature.player.engine.ExoPlayerEngine
 import blbl.cat3399.feature.player.engine.IjkPlayerEngine
-import blbl.cat3399.feature.player.engine.IjkPlayerPlugin
-import blbl.cat3399.feature.player.engine.IjkPlayerPluginUi
 import blbl.cat3399.feature.player.engine.PlayerEngineKind
 import blbl.cat3399.feature.player.engine.PlaybackSource
 import blbl.cat3399.feature.settings.SettingsActivity
@@ -176,6 +172,7 @@ class PlayerActivity : BaseActivity() {
         )
     }
     internal var loadJob: kotlinx.coroutines.Job? = null
+    internal var streamReloadJob: Job? = null
     internal var lastEndedActionAtMs: Long = 0L
     internal var playbackUncaughtHandler: CoroutineExceptionHandler? = null
     internal var actionLiked: Boolean = false
@@ -275,6 +272,7 @@ class PlayerActivity : BaseActivity() {
     internal var subtitleConfig: MediaItem.SubtitleConfiguration? = null
     internal var subtitleItems: List<SubtitleItem> = emptyList()
     internal var subtitleLoadJob: Job? = null
+    private var ijkSubtitles: IjkSubtitleRenderer? = null
     internal var lastAvailableQns: List<Int> = emptyList()
     internal var lastAvailableAudioIds: List<Int> = emptyList()
     private var danmakuSegmentSizeMs: Int = DANMAKU_DEFAULT_SEGMENT_MS
@@ -834,24 +832,7 @@ class PlayerActivity : BaseActivity() {
             session = session.restoreFromEngineSwitchJsonString(sessionOverrideJson)
         }
 
-        val desiredEngineKind = session.engineKind
-        val engineKind =
-            if (desiredEngineKind == PlayerEngineKind.IjkPlayer && !IjkPlayerPlugin.isInstalled(this)) {
-                val status = IjkPlayerPlugin.status(this)
-                val text =
-                    if (status == IjkPlayerPlugin.InstallStatus.NeedsUpdate) {
-                        "IjkPlayer 插件需要更新，已临时使用 ExoPlayer"
-                    } else {
-                        "IjkPlayer 插件未安装，已临时使用 ExoPlayer"
-                    }
-                AppToast.showLong(this, text)
-                IjkPlayerPluginUi.ensureInstalled(this) {
-                    if (!isFinishing && !isDestroyed) recreate()
-                }
-                PlayerEngineKind.ExoPlayer
-            } else {
-                desiredEngineKind
-            }
+        val engineKind = session.engineKind.availableFor(session.audioBalanceLevel)
         if (session.engineKind != engineKind) {
             session = session.copy(engineKind = engineKind)
         }
@@ -886,15 +867,12 @@ class PlayerActivity : BaseActivity() {
         binding.danmakuView.setIsPlayingProvider { player?.isPlaying == true }
         binding.danmakuView.setPlaybackSpeedProvider { player?.playbackSpeed ?: 1.0f }
         binding.danmakuView.setConfigProvider { session.danmaku.toConfig() }
-        if (engine.capabilities.subtitlesSupported && exo != null) {
+        if (engine.capabilities.subtitlesSupported) {
             configureSubtitleView()
+            applySubtitleEnabled()
         }
         engine.setPlaybackSpeed(session.playbackSpeed)
         applyPlaybackMode(engine)
-        // Subtitle enabled state follows session (default from global prefs).
-        if (engine.capabilities.subtitlesSupported && exo != null) {
-            applySubtitleEnabled(exo)
-        }
         engine.addListener(
             object : BlblPlayerEngine.Listener {
                 override fun onPlayerError(error: Throwable) {
@@ -911,7 +889,7 @@ class PlayerActivity : BaseActivity() {
                                 playbackException,
                             )
                             trace?.log("player:seamlessFallback", "error=${playbackException.errorCodeName}")
-                            reloadStream(keepPosition = true, resetConstraints = false, reason = "seamless_player_error")
+                            reloadStream(keepPosition = true, resetConstraints = false, autoPlay = engine.playWhenReady, reason = "seamless_player_error")
                             return
                         }
                         val httpCode = findHttpResponseCode(playbackException)
@@ -940,17 +918,21 @@ class PlayerActivity : BaseActivity() {
                                     "attempt=$decodeFallbackAttemptCount/${HIGH_SPEC_FALLBACK_MAX_ATTEMPTS} type=${playbackException.errorCodeName} to=$nextConstraints",
                                 )
                                 AppToast.show(this@PlayerActivity, "杜比/无损播放失败，尝试回退到普通轨道…")
-                                reloadStream(keepPosition = true, resetConstraints = false)
+                                reloadStream(keepPosition = true, resetConstraints = false, autoPlay = engine.playWhenReady)
                                 return
                             }
                         }
-                        AppToast.show(this@PlayerActivity, "播放失败：${playbackException.errorCodeName}")
-                        return
                     }
-                    AppToast.showLong(this@PlayerActivity, "播放失败：${error.message ?: "未知错误"}")
+                    if (engine is IjkPlayerEngine) {
+                        AppToast.show(this@PlayerActivity, "播放失败，正在切换到 ExoPlayer 续播")
+                        restartForEngineSwitch(PlayerEngineKind.ExoPlayer)
+                    } else {
+                        AppToast.showLong(this@PlayerActivity, "播放失败：${playbackException?.errorCodeName ?: error.message ?: "未知错误"}")
+                    }
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    ijkSubtitles?.sync()
                     updatePlayPauseIcon(isPlaying)
                     restartAutoHideTimer()
                     // DanmakuView stops its own vsync loop when playback is paused; kick it on state changes.
@@ -964,6 +946,7 @@ class PlayerActivity : BaseActivity() {
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    ijkSubtitles?.sync()
                     updateProgressUi()
                     val state =
                         when (playbackState) {
@@ -996,6 +979,7 @@ class PlayerActivity : BaseActivity() {
                 }
 
                 override fun onPositionDiscontinuity(newPositionMs: Long) {
+                    ijkSubtitles?.sync()
                     // Rely on player discontinuity callbacks to re-sync danmaku.
                     // Avoid doing "big jump" heuristics inside DanmakuView (which can be triggered by UI jank).
                     binding.danmakuView.notifySeek(newPositionMs)
@@ -1014,6 +998,15 @@ class PlayerActivity : BaseActivity() {
                 }
 
                 override fun onVideoTrackChanged(qn: Int, codecid: Int) {
+                    if (engine is IjkPlayerEngine) {
+                        engine.currentDash?.let { selected ->
+                            if (selected != lastPickedDash) {
+                                lastPickedDash = selected
+                                debug.cdnHost = Uri.parse(selected.videoUrl).host
+                                schedulePlayUrlAutoRefresh(selected, reason = "ijk_track_change")
+                            }
+                        }
+                    }
                     trace?.log("player:videoTrack", "qn=$qn codecid=$codecid pos=${engine.currentPosition}ms")
                     applyResolutionFallbackIfNeeded(requestedQn = session.targetQn, actualQn = qn)
                     pendingResolutionSuccessHintQn?.let {
@@ -1945,11 +1938,14 @@ class PlayerActivity : BaseActivity() {
         pageListLoadMoreCallbacks.clear()
         partsListLoadMoreCallbacks.clear()
         loadJob?.cancel()
+        streamReloadJob?.cancel()
         cancelDanmakuLoading(reason = "destroy")
         loadJob = null
         dismissAutoResumeHint()
         stopReportProgressLoop(flush = false, reason = "destroy")
         trace?.log("exo:detachView")
+        ijkSubtitles?.setTrack(null)
+        ijkSubtitles = null
         binding.playerView.player = null
         player?.setVideoSurface(null)
         ijkTextureSurface?.release()
@@ -2104,12 +2100,7 @@ class PlayerActivity : BaseActivity() {
         }
 
         binding.btnSubtitle.setOnClickListener {
-            val exo = (engine as? ExoPlayerEngine)?.exoPlayer
-            if (exo == null) {
-                AppToast.show(this, "当前播放器内核不支持字幕")
-                return@setOnClickListener
-            }
-            toggleSubtitles(exo)
+            toggleSubtitles()
             setControlsVisible(true)
         }
 
@@ -2429,19 +2420,19 @@ class PlayerActivity : BaseActivity() {
         binding.btnSubtitle.imageTintList = ContextCompat.getColorStateList(this, colorRes)
     }
 
-    internal fun toggleSubtitles(exo: ExoPlayer) {
+    internal fun toggleSubtitles() {
         if (!subtitleAvailabilityKnown) {
-            loadAndEnableSubtitlesOnDemand(exo)
+            loadAndEnableSubtitlesOnDemand()
             return
         }
         if (!subtitleAvailable) {
             AppToast.show(this, "该视频暂无字幕")
             return
         }
-        applySubtitleEnabledSetting(!session.subtitleEnabled, exo)
+        applySubtitleEnabledSetting(!session.subtitleEnabled)
     }
 
-    internal fun loadAndEnableSubtitlesOnDemand(exo: ExoPlayer) {
+    internal fun loadAndEnableSubtitlesOnDemand() {
         if (subtitleLoadJob?.isActive == true) {
             AppToast.show(this, "字幕加载中")
             return
@@ -2463,7 +2454,6 @@ class PlayerActivity : BaseActivity() {
             persistEnable = true,
             showUnavailableToast = true,
             reason = "manual",
-            exo = exo,
         )
     }
 
@@ -2476,7 +2466,6 @@ class PlayerActivity : BaseActivity() {
         persistEnable: Boolean,
         showUnavailableToast: Boolean,
         reason: String,
-        exo: ExoPlayer? = null,
     ) {
         if (subtitleLoadJob?.isActive == true) {
             trace?.log("subtitle:load:skip", "reason=already_running")
@@ -2505,19 +2494,18 @@ class PlayerActivity : BaseActivity() {
                         return@launch
                     }
 
-                    val activeExo = exo ?: (player as? ExoPlayerEngine)?.exoPlayer
-                    if (activeExo == null) return@launch
+                    val engine = player ?: return@launch
                     if (enableWhenLoaded) {
                         if (persistEnable) {
-                            applySubtitleEnabledSetting(true, activeExo)
+                            applySubtitleEnabledSetting(true)
                         } else {
-                            applySubtitleEnabled(activeExo)
+                            applySubtitleEnabled()
                             updateSubtitleButton()
                             (binding.recyclerSettings.adapter as? PlayerSettingsAdapter)?.let { refreshSettings(it) }
                         }
-                        reloadStream(keepPosition = true)
+                        if (engine is ExoPlayerEngine) reloadStream(keepPosition = true, autoPlay = engine.playWhenReady)
                     } else {
-                        applySubtitleEnabled(activeExo)
+                        applySubtitleEnabled()
                     }
                 } catch (throwable: Throwable) {
                     if (throwable is CancellationException) throw throwable
@@ -2528,8 +2516,10 @@ class PlayerActivity : BaseActivity() {
             }
     }
 
-    internal fun applySubtitleEnabled(exo: ExoPlayer) {
+    internal fun applySubtitleEnabled() {
         val disable = (!subtitleAvailable) || (!session.subtitleEnabled)
+        ijkSubtitles?.setTrack(if (disable) null else subtitleConfig?.uri?.path)
+        val exo = (player as? ExoPlayerEngine)?.exoPlayer ?: return
         exo.trackSelectionParameters =
             exo.trackSelectionParameters
                 .buildUpon()
@@ -3104,13 +3094,15 @@ class PlayerActivity : BaseActivity() {
         val bvid = currentBvid
         if (cid <= 0 || bvid.isBlank()) return
         val pos = engine.currentPosition
+        val wasPlaying = engine.playWhenReady
         val reloadStartedAtMs = SystemClock.elapsedRealtime()
         AppLog.i(
             "QualitySwitch",
             "reload start reason=$reason keepPosition=$keepPosition resetConstraints=$resetConstraints autoPlay=$autoPlay " +
                 "savedPos=$pos currentQn=${session.actualQn} targetQn=${session.targetQn} seamlessSource=${engine.isSeamlessQualitySource}",
         )
-        lifecycleScope.launch {
+        streamReloadJob?.cancel()
+        streamReloadJob = lifecycleScope.launch {
             try {
                 val (qn, fnval) = playUrlParamsForSession()
                 if (resetConstraints) {
@@ -3128,7 +3120,10 @@ class PlayerActivity : BaseActivity() {
                         fnval = fnval,
                         constraints = playbackConstraints,
                     )
+                if (!isActive || currentBvid != bvid || currentCid != cid || player !== engine) return@launch
                 val positionBeforeCommit = engine.currentPosition
+                val resumePosition = if (keepPosition) positionBeforeCommit.takeIf { it > 0L } ?: pos else null
+                val resumePlayback = if (wasPlaying == engine.playWhenReady) autoPlay else engine.playWhenReady
                 AppLog.i(
                     "QualitySwitch",
                     "reload fetched reason=$reason costMs=${SystemClock.elapsedRealtime() - reloadStartedAtMs} " +
@@ -3140,10 +3135,6 @@ class PlayerActivity : BaseActivity() {
                 lastAvailableQns = parseDashVideoQnList(playStream)
                 lastAvailableAudioIds = parseDashAudioIdList(playStream, constraints = playbackConstraints)
                 logPlayUrlTrackSummary(source = "reload", stream = playStream, constraints = playbackConstraints)
-                if (engine.kind == PlayerEngineKind.IjkPlayer && playable !is Playable.Dash) {
-                    AppToast.showLong(this@PlayerActivity, "IjkPlayer 内核仅支持 DASH（音视频分离）流，请切回 ExoPlayer")
-                    return@launch
-                }
                 when (playable) {
                     is Playable.Dash -> {
                         lastPickedDash = playable
@@ -3154,7 +3145,7 @@ class PlayerActivity : BaseActivity() {
                                 playable = playable,
                                 subtitle = subtitleConfig,
                                 durationMs = currentViewDurationMs,
-                                initialPositionMs = pos.takeIf { keepPosition },
+                                initialPositionMs = resumePosition,
                                 seamlessQualitySwitchEnabled = session.seamlessQualitySwitchEnabled && !seamlessQualitySwitchDisabledForPlayback,
                             ),
                         )
@@ -3172,7 +3163,7 @@ class PlayerActivity : BaseActivity() {
                                 playable = playable,
                                 subtitle = subtitleConfig,
                                 durationMs = currentViewDurationMs,
-                                initialPositionMs = pos.takeIf { keepPosition },
+                                initialPositionMs = resumePosition,
                                 seamlessQualitySwitchEnabled = session.seamlessQualitySwitchEnabled && !seamlessQualitySwitchDisabledForPlayback,
                             ),
                         )
@@ -3189,7 +3180,7 @@ class PlayerActivity : BaseActivity() {
                                 playable = playable,
                                 subtitle = subtitleConfig,
                                 durationMs = currentViewDurationMs,
-                                initialPositionMs = pos.takeIf { keepPosition },
+                                initialPositionMs = resumePosition,
                                 seamlessQualitySwitchEnabled = session.seamlessQualitySwitchEnabled && !seamlessQualitySwitchDisabledForPlayback,
                             ),
                         )
@@ -3198,13 +3189,14 @@ class PlayerActivity : BaseActivity() {
                 schedulePlayUrlAutoRefresh(playable, reason = "reload_stream")
                 AppLog.i(
                     "QualitySwitch",
-                    "reload commit reason=$reason seekTarget=${if (keepPosition) pos else -1L} positionBeforePrepare=${engine.currentPosition} " +
+                    "reload commit reason=$reason seekTarget=${resumePosition ?: -1L} positionBeforePrepare=${engine.currentPosition} " +
                         "seamlessSource=${engine.isSeamlessQualitySource}",
                 )
                 engine.prepare()
-                (engine as? ExoPlayerEngine)?.exoPlayer?.let { applySubtitleEnabled(it) }
-                engine.playWhenReady = autoPlay
+                applySubtitleEnabled()
+                engine.playWhenReady = resumePlayback
             } catch (t: Throwable) {
+                if (t is CancellationException) throw t
                 AppLog.e("Player", "reloadStream failed", t)
                 if (!handlePlayUrlErrorIfNeeded(t)) {
                     AppToast.show(this@PlayerActivity, "切换失败：${t.message}")
@@ -3813,6 +3805,11 @@ class PlayerActivity : BaseActivity() {
             ),
         )
         ijkRenderView = renderView
+        binding.playerView.subtitleView?.let { view ->
+            (view.parent as? android.view.ViewGroup)?.removeView(view)
+            binding.ijkContainer.addView(view, FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            ijkSubtitles = IjkSubtitleRenderer(lifecycleScope, engine, view)
+        }
 
         when (renderView) {
             is SurfaceView -> {

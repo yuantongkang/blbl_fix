@@ -20,8 +20,8 @@ android {
         applicationId = "blbl.cat3399"
         minSdk = 21
         targetSdk = 36
-        versionCode = ((project.findProperty("versionCode") as String?)?.toInt() ?: 23).coerceAtLeast(23)
-        versionName = project.findProperty("versionName") as String? ?: "1.6.2"
+        versionCode = ((project.findProperty("versionCode") as String?)?.toInt() ?: 24).coerceAtLeast(24)
+        versionName = project.findProperty("versionName") as String? ?: "1.6.3"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -44,7 +44,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("release")
+            if (!providers.gradleProperty("unsignedRelease").orNull.toBoolean()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -66,6 +68,15 @@ android {
         jvmTarget = "17"
     }
 
+    if (providers.gradleProperty("splitApks").orNull.toBoolean()) {
+        splits.abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+            isUniversalApk = true
+        }
+    }
+
     packaging {
         resources {
             excludes += setOf(
@@ -76,8 +87,7 @@ android {
             )
         }
         jniLibs {
-            // IjkPlayer native libs are shipped as an on-demand plugin (downloaded when needed).
-            excludes += setOf("**/libijkplayer.so")
+            useLegacyPackaging = true
         }
     }
 }

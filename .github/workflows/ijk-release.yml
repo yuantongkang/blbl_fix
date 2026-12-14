@@ -1,0 +1,84 @@
+name: IjkPlayer Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: 留空构建五个 APK，完成本地签名并上传草稿后填写构建运行 ID 发布
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: inputs.build_run_id == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - name: 校验内核并构建分架构和通用安装包
+        run: |
+          set -euo pipefail
+          echo 'bb8db505aa08c22c2dba2e0cb7727341197ea2a8a3d80a165c80824226bbd230  app/libs/ijkplayer-cmake-release.aar' | sha256sum -c -
+          ./gradlew :app:assembleRelease -PsplitApks=true -PunsignedRelease=true
+          cd app/build/outputs/apk/release
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            lib="lib/$abi/libijkplayer.so"
+            test "$(unzip -Z1 "app-$abi-release-unsigned.apk" 'lib/*/libijkplayer.so')" = "$lib"
+            unzip -p "app-$abi-release-unsigned.apk" "$lib" > "$RUNNER_TEMP/$abi.so"
+            grep -aqF -- '--enable-demuxer=dash' "$RUNNER_TEMP/$abi.so"
+            unzip -p app-universal-release-unsigned.apk "$lib" | cmp - "$RUNNER_TEMP/$abi.so"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ijk-unsigned
+          if-no-files-found: error
+          path: |
+            app/build/outputs/apk/release/*-unsigned.apk
+            app/build/outputs/apk/release/output-metadata.json
+
+  publish:
+    if: inputs.build_run_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
+    steps:
+      - name: 核对构建来源和版本
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID" | jq -e --arg sha "$GITHUB_SHA" '
+            .head_sha == $sha and .conclusion == "success" and .path == ".github/workflows/ijk-release.yml"'
+          gh run download "$BUILD_RUN_ID" -n ijk-unsigned -D unsigned
+          version=$(jq -er '.elements[0].versionName' unsigned/output-metadata.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: 核对草稿、签名证书和全部 APK 内容
+        run: |
+          set -euo pipefail
+          gh release view "v$VERSION" --json isDraft,targetCommitish,assets | jq -e --arg sha "$GITHUB_SHA" '
+            .isDraft and .targetCommitish == $sha and (.assets | length == 5)'
+          gh release download "v$VERSION" --pattern '*.apk' --dir signed
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          for abi in arm64-v8a armeabi-v7a x86 x86_64 universal; do
+            apk="signed/blbl-$VERSION-ijk-$abi.apk"
+            "$tools/apksigner" verify --print-certs "$apk" > cert.txt
+            grep -Fx 'Signer #1 certificate SHA-256 digest: e32657d43e4e89e0e55523475b86e0a50609189e4f56c53328b7633fa1406d1e' cert.txt
+            "$tools/zipalign" -c 4 "$apk"
+            unzip -q "unsigned/app-$abi-release-unsigned.apk" -d "original-$abi"
+            unzip -q "$apk" -d "verified-$abi" -x 'META-INF/*.RSA' 'META-INF/*.SF' 'META-INF/MANIFEST.MF'
+            diff -qr "original-$abi" "verified-$abi"
+          done
+      - name: 发布 GitHub Release
+        run: gh release edit "v$VERSION" --draft=false --latest

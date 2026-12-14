@@ -33,7 +33,7 @@
 
 - 侧边栏导航：搜索 / 推荐 / 分类 / 动态 / 直播 / 我的
 - 扫码登录入口
-- 视频播放：Media3(ExoPlayer)，支持分辨率/编码/倍速/字幕/弹幕等设置
+- 点播和直播默认使用内置 IjkPlayer，支持清晰度、编码、倍速、字幕、弹幕等设置。开启音频平衡或播放失败时可回退到 Media3（ExoPlayer）。
 - 设置页：播放与弹幕偏好等
 
 ## 技术栈
@@ -71,12 +71,18 @@
 
 ## GitHub Actions
 
-仓库包含两套手动触发的工作流：
+发布内置 IjkPlayer 的版本时，在 `main` 上运行 **IjkPlayer Release**。
+
+1. 更新 `app/build.gradle.kts` 中的版本号和 `CHANGELOG.md`。首次运行时留空 `build_run_id`，下载 `ijk-unsigned` 构建产物。
+2. 用本项目发布密钥通过 `apksigner` 签署五个 APK，命名为 `blbl-<版本号>-ijk-<架构>.apk`。架构为 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64` 和 `universal`。
+3. 建立标签为 `v<版本号>` 的 Release 草稿，目标填构建提交的完整 SHA，上传五个签名包。用同一提交再次运行工作流，`build_run_id` 填首次构建的运行 ID。校验签名、包内容和提交后，工作流会公开发布草稿。
+
+其它构建入口：
 
 - Android Debug：手动输入 `version_name`
 - Android Release：同上，额外需要签名 Secrets
 
-需要在仓库 Secrets 中配置：
+使用 Android Release 工作流时需要在仓库 Secrets 中配置：
 
 - `RELEASE_KEYSTORE_BASE64`
 - `RELEASE_STORE_PASSWORD`

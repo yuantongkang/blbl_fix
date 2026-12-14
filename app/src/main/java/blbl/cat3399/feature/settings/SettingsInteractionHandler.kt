@@ -44,8 +44,6 @@ import blbl.cat3399.core.ui.popup.PopupAction
 import blbl.cat3399.core.ui.popup.PopupActionRole
 import blbl.cat3399.core.update.ApkUpdateFlow
 import blbl.cat3399.core.update.ApkUpdater
-import blbl.cat3399.feature.player.engine.IjkPlayerPlugin
-import blbl.cat3399.feature.player.engine.IjkPlayerPluginUi
 import blbl.cat3399.feature.player.AudioBalanceLevel
 import blbl.cat3399.feature.player.PlaybackSettingChoices
 import blbl.cat3399.feature.player.PlayerCustomShortcutCatalog
@@ -1422,12 +1420,8 @@ class SettingsInteractionHandler(
                             "IjkPlayer" -> blbl.cat3399.core.prefs.AppPrefs.PLAYER_ENGINE_IJK
                             else -> blbl.cat3399.core.prefs.AppPrefs.PLAYER_ENGINE_EXO
                         }
-                    if (value == blbl.cat3399.core.prefs.AppPrefs.PLAYER_ENGINE_IJK) {
-                        IjkPlayerPluginUi.ensureInstalled(activity) {
-                            prefs.playerEngineKind = value
-                            AppToast.show(activity, "播放器内核：$selected（下次播放生效）")
-                            renderer.refreshSection(entry.id)
-                        }
+                    if (value == AppPrefs.PLAYER_ENGINE_IJK && prefs.playerAudioBalanceLevel != AppPrefs.PLAYER_AUDIO_BALANCE_OFF) {
+                        AppToast.show(activity, "切换到 IjkPlayer 前请先关闭音频平衡")
                         return@showChoiceDialog
                     }
 
@@ -1453,6 +1447,9 @@ class SettingsInteractionHandler(
                 ) { selected ->
                     val picked = options.firstOrNull { it.label == selected } ?: AudioBalanceLevel.Off
                     prefs.playerAudioBalanceLevel = picked.prefValue
+                    if (picked != AudioBalanceLevel.Off && prefs.playerEngineKind == AppPrefs.PLAYER_ENGINE_IJK) {
+                        AppToast.show(activity, "音频平衡开启期间将使用 ExoPlayer")
+                    }
                     renderer.refreshSection(entry.id)
                 }
             }
@@ -1579,7 +1576,6 @@ class SettingsInteractionHandler(
                 copyToClipboard(label = "QQ交流群", text = SettingsConstants.QQ_GROUP, toastText = "已复制群号：${SettingsConstants.QQ_GROUP}")
             }
 
-            SettingId.PlayerKernelCheck -> handlePlayerKernelCheck()
 
             SettingId.CheckUpdate -> {
                 when (val checkState = state.testUpdateCheckState) {
@@ -1598,26 +1594,6 @@ class SettingsInteractionHandler(
             }
 
             else -> AppLog.i("Settings", "click id=${entry.id.key} title=${entry.title}")
-        }
-    }
-
-    private fun handlePlayerKernelCheck() {
-        when (IjkPlayerPlugin.status(activity)) {
-            IjkPlayerPlugin.InstallStatus.Unsupported -> {
-                AppToast.showLong(activity, "当前设备不支持 IjkPlayer（ABI=${Build.SUPPORTED_ABIS.joinToString()}）")
-            }
-
-            IjkPlayerPlugin.InstallStatus.Installed -> {
-                AppToast.show(activity, "播放器内核已是最新")
-            }
-
-            IjkPlayerPlugin.InstallStatus.NotInstalled,
-            IjkPlayerPlugin.InstallStatus.NeedsUpdate,
-            -> {
-                IjkPlayerPluginUi.ensureInstalled(activity) {
-                    renderer.refreshAboutSectionKeepPosition()
-                }
-            }
         }
     }
 
